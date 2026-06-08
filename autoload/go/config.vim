@@ -188,6 +188,13 @@ function! go#config#DefReuseBuffer() abort
   return get(g:, 'go_def_reuse_buffer', 0)
 endfunction
 
+function! go#config#DocGetHandlerSequence()
+  " NOTE: '*' is "try everything"
+  " MAYBE: ensure value is of string type (error if not?) (use a common
+  " function for this?)
+  return get(g:, 'go_doc_handlers_sequence', '*')
+endfunction
+
 function! go#config#DefMode() abort
   return get(g:, 'go_def_mode', 'gopls')
 endfunction

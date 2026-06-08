@@ -42,6 +42,7 @@ function! go#doc#OpenBrowser(...) abort
   call go#util#OpenBrowser(godoc_url)
 endfunction
 
+" original version {{{
 function! go#doc#Open(newmode, mode, ...) abort
   " With argument: run "godoc [arg]".
   if len(a:000)
@@ -57,6 +58,140 @@ function! go#doc#Open(newmode, mode, ...) abort
 
   call s:GodocView(a:newmode, a:mode, l:out)
 endfunction
+" }}}
+
+" new version {{{
+if 1 " TODO: remove the if..endif, and leave the code in between
+
+unlet! s:doc_handlers_sequence_default
+
+function! s:doc_handlers_sequence_getkeysortorder(k) abort
+  "+/-? return get(get(s:doc_open_handlers_dict, a:k, {}), 'default_order', 999)
+  return get(s:doc_open_handlers_dict[a:k], 'default_order', 999)
+endfunction
+
+" DOC: see ':h sort()'
+function s:sort_helper_diff_to_sortretcode(v) abort
+  return (a:v == 0) ? 0 : ((a:v > 0) ? 1 : -1)
+endfunction
+
+function! s:doc_handlers_sequence_sortfunc(k1, k2) abort
+  return s:sort_helper_diff_to_sortretcode(s:doc_handlers_sequence_getkeysortorder(a:k1) - s:doc_handlers_sequence_getkeysortorder(a:k2))
+endfunction
+
+function! s:go_doc_async_start() abort
+  let l:handlers_seq_sep = ','
+  let l:handlers_sequence_str = go#config#DocGetHandlerSequence()
+
+  if l:handlers_sequence_str ==# '*'
+    if exists('s:doc_handlers_sequence_default')
+      let l:handlers_sequence_str = s:doc_handlers_sequence_default
+    else
+      let l:handlers_sequence_str = join(sort(keys(s:doc_open_handlers_dict), function('s:doc_handlers_sequence_sortfunc')), l:handlers_seq_sep)
+      let s:doc_handlers_sequence_default = l:handlers_sequence_str
+    endif
+  endif
+
+  "? ... prev: v1: let l:handlers_sequence_list = filter(split(l:handlers_sequence_str, l:handlers_seq_sep), '!empty(v:val) && has_key(s:doc_open_handlers_dict, v:val)')
+  "? ... prev: v1: " NOTE: this is the 'self' for the bound s:doc_process_infodict()
+  "? ... prev: v1: let l:doc_job_dict = {
+  "? ... prev: v1:       \   'params': {
+  "? ... prev: v1:       \       'handlers_sequence_str': l:handlers_sequence_str,
+  "? ... prev: v1:       \       'handlers_sequence_list': l:handlers_sequence_list,
+  "? ... prev: v1:       \     },
+  "? ... prev: v1:       \   'handlers_to_process': map(copy(l:handlers_sequence_list), 'extend(copy(s:doc_open_handlers_dict[v:val]), { "handler_key": v:val }, "error")'),
+  "? ... prev: v1:       \ }
+  let l:handlers_sequence_dict_list = filter(
+        \   map(
+        \       filter(
+        \           split(l:handlers_sequence_str, l:handlers_seq_sep),
+        \           '!empty(v:val) && has_key(s:doc_open_handlers_dict, v:val)'
+        \         ),
+        \       'extend(copy(s:doc_open_handlers_dict[v:val]), { "handler_key": v:val }, "error")'
+        \     ),
+        \   '!has_key(v:val, "enabled_predicate") || call(v:val["enabled_predicate"], [])'
+        \ )
+
+  " NOTE: this is the 'self' for the bound s:doc_process_infodict() and
+  " friends
+  let l:doc_job_dict = {
+        \   'params': {
+        \       'handlers_sequence_str': l:handlers_sequence_str,
+        \       'handlers_sequence_dict_list': l:handlers_sequence_dict_list,
+        \     },
+        \   'handlers_to_process': deepcopy(l:handlers_sequence_dict_list),
+        \   'start_next_step': function('s:doc_job_next_step'),
+        \   'process_infodict': function('s:doc_process_infodict'),
+        \ }
+
+  call l:doc_job_dict.start_next_step()
+
+  return !0
+endfunction
+
+" TODO: add elements to each dictionary:
+"  - 'mod_enabled_func': "detect module is enabled" function
+"  - 'mod_enabled_expr': expression to be eval()-ed instead of function
+let s:doc_open_handlermodules_dict =
+      \ {
+      \   'lsp': {
+      \     },
+      \   'guru': {
+      \     },
+      \ }
+
+" DOC: keys: MODULE_ID ":" METHOD
+"  MAYBE: think about the 'lsp:info', too (still unimplemented -- will there ever be a need/point to that?)
+let s:doc_open_handlers_dict =
+      \ {
+      \   'lsp:doc' : {
+      \       'func_std': function('go#lsp#GetDocCustom', [0]),
+      \       'default_order': 1,
+      \     },
+      \   'guru:info': {
+      \       'func_std': function('go#guru#GetInfoCustom', [0]),
+      \       'default_order': 5,
+      \     }
+      \ }
+
+function! s:doc_process_infodict(info_dict, ...) abort dict
+  " ref: go#util#ShowInfoResult():
+  "   function! go#util#ShowInfoResult(info_dict, ...) abort
+  "     if a:info_dict.err_flag
+  "       call go#util#EchoError(a:info_dict.err_msg)
+  "       return
+  "     endif
+  "     " success
+  "     call go#util#ShowInfo(a:info_dict.result_info.info_friendly)
+  "   endfunction
+endfunction
+
+" DOC: see 'self' dictionary defined in function 's:go_doc_async_start()'.
+function! s:doc_job_next_step() abort dict
+  " TOOD: implement
+endfunction
+
+function! go#doc#Open(newmode, mode, ...) abort
+  " With argument: run "godoc [arg]".
+  if a:0 > 0
+    let [l:out, l:err] = go#util#Exec(['go', 'doc'] + a:000)
+  else " Without argument: use gopls to get documentation
+    "+ prev: v1: let [l:out, l:err] = go#lsp#Doc()
+    let l:err = ! s:go_doc_async_start()
+  endif
+
+  if exists('l:err') && l:err
+    call go#util#EchoError(out)
+    return
+  endif
+
+  if exists('l:out')
+    call s:GodocView(a:newmode, a:mode, l:out)
+  endif
+endfunction
+
+endif
+" }}}
 
 function! s:GodocView(newposition, position, content) abort
   " popup window

@@ -1036,6 +1036,105 @@ function! s:docFromHoverResult(msg) abort dict
   return [l:content, 0]
 endfunction
 
+function! go#lsp#GetDocCustom(showstatus, fn_resulthandler) abort
+  " XREF: see go#guru#GetInfoCustom() {{{
+  let l:retdict_error = {
+        \ }
+
+  if type(a:fn_resulthandler) != type(function('len'))
+    call go#util#update_result_err_dict(
+          \   l:retdict_error,
+          \   'invalid_arg',
+          \   "go#lsp#GetDocCustom(): a:fn_resulthandler is not a function/funcref"
+          \ )
+  " check if the version of Vim being tested supports json_decode()
+  elseif !exists("*json_decode")
+    call go#util#update_result_err_dict(
+          \   l:retdict_error,
+          \   'editor_support_missing',
+          \   "go#lsp#GetDocCustom() requires 'json_decode'. Update your Vim/Neovim version."
+          \ )
+  endif
+  if go#util#finalize_result_err_dict(l:retdict_error).err_flag
+    " MAYBE: make sure that this is called asynchronously, and after this
+    " (caller) function completes.
+    "? call a:fn_resulthandler(l:retdict_error)
+    call call(a:fn_resulthandler, [ l:retdict_error ])
+    return
+  endif
+  " }}}
+
+  " initial validation passed: trigger async job/task
+
+  let l:fname = expand('%:p')
+  let [l:line, l:col] = go#lsp#lsp#Position()
+
+  call go#lsp#DidChange(l:fname)
+
+  let l:lsp = s:lspfactory.get()
+  let l:msg = go#lsp#message#Hover(l:fname, l:line, l:col)
+  let l:state = s:newHandlerState('doc')
+  " from previous go#lsp#Doc(): let l:resultHandler = go#promise#New(function('s:docFromHoverResult', [], l:state), 10000, '')
+  let l:state.handleResult = function('s:dochover_call_with_result_dict', [a:fn_resulthandler], l:state)
+  " MAYBE: use another function that will handle the error in a
+  " 'a:fn_resulthandler'-proper way?
+  let l:state.error = funcref('s:noop')
+  return l:lsp.sendMessage(l:msg, l:state)
+endfunction
+
+function! go#lsp#DocNew() abort
+  return go#lsp#GetDocCustom(0, function('go#util#ShowInfoResult') )
+endfunction
+
+" ref: function! s:info_call_with_result_dict(Func, exit_val, output, mode)
+"? prev: function! s:handleresult_dochover_doc(fn_next, msg) abort dict # name only)
+function! s:dochover_call_with_result_dict(Func, msg) abort dict
+  let l:info_dict = go#util#finalize_result_err_dict(s:parse_hoverresult_get_doc(a:msg))
+  return call(a:Func, [ l:info_dict ])
+endfunction
+
+function! s:parse_hoverresult_get_doc(msg) abort
+  let l:retdict = {
+        \   'parse_args': {
+        \     'output': a:msg,
+        \   },
+        \ }
+
+  if type(a:msg) is type('')
+    return go#util#update_result_err_dict(l:retdict, 'output_has_error_info', a:msg)
+  endif
+
+  " default dictionary to be stored as l:retdict.result_info
+  let l:infodict = {
+        \   'info_friendly': '',
+        \   'info_doc_key': '',
+        \   'info_doc_signature': '',
+        \   'info_typeid': '',
+        \   'info_docstring_ml': '',
+        \ }
+
+  if a:msg is v:null || !has_key(a:msg, 'contents')
+    " undocumented: nothing else to be done at this point
+  else
+    let l:value = json_decode(a:msg.contents.value)
+    if type(l:value) != type({})
+      return go#util#update_result_err_dict(l:retdict, 'output_json_parse_error')
+    endif
+    let l:retdict.output_parsed = l:value
+
+    let l:infodict.info_doc_signature = get(l:value, 'signature', '')
+    let l:infodict.info_docstring_ml = get(l:value, 'fullDocumentation', '')
+  endif
+
+  " updates with defaults, calculated fields
+  call go#util#UpdateInfoResult(l:infodict)
+
+  " update output dictionary
+  let l:retdict.result_info = l:infodict
+
+  return go#util#update_result_err_dict(l:retdict)
+endfunction
+
 function! go#lsp#DocLink() abort
   let l:fname = expand('%:p')
   let [l:line, l:col] = go#lsp#lsp#Position()
@@ -1113,6 +1212,43 @@ function! go#lsp#GetInfo()
   call l:lsp.sendMessage(l:msg, l:state)
   return l:info.await()
 endfunction
+
+" MAYBE: move this logic to the "doc" family (instead of "info"), as that's
+" the one in which the actual "doc parsing" happens.
+" args:
+"  showstatus : whether to show backend job status information in vim (statusline/logs?)
+"  fn_resulthandler : a funcref that will be called with the following args:
+"    a:info_dict : a dictionary that has been processed by
+"     go#util#finalize_result_err_dict(), and (if !a:info_dict.err_flag) has:
+"       'result_info': {
+"         'info_friendly': (string)
+"         'info_doc_key': (string)
+"         'info_typeid': (string)
+"         'info_docstring_ml' (string, optional) ("docstring": string with the
+"           actual documentation text, multiline): 'lsp' seems to extract
+"           this, but 'guru'
+"       }
+"   ref: see autoload/go/guru.vim: s:info_resulthandler_showinfo(info_dict, ...) abort
+" ref: function! go#guru#GetInfoCustom(showstatus, fn_resulthandler) abort
+" TODO:implement
+"? ... function! go#lsp#GetInfoCustom(showstatus, fn_resulthandler) abort
+"? ...   " TODO: implement
+"? ...   let l:fname = expand('%:p')
+"? ...   let [l:line, l:col] = go#lsp#lsp#Position()
+"? ...
+"? ...   call go#lsp#DidChange(l:fname)
+"? ...
+"? ...   let l:lsp = s:lspfactory.get()
+"? ...
+"? ...   " NOTE: [ev] the statustype arg determines the string to log/write in a msg
+"? ...   " when the reply is read. '' means "do not report/show anything".
+"? ...   let l:state = s:newHandlerState(a:showstatus ? 'info' : '')
+"? ...
+"? ...   let l:state.handleResult = funcref('s:infoDefinitionHandler', [a:fn_resulthandler, a:showstatus], l:state)
+"? ...   let l:state.error = funcref('s:noop')
+"? ...   let l:msg = go#lsp#message#Definition(l:fname, l:line, l:col)
+"? ...   return l:lsp.sendMessage(l:msg, l:state)
+"? ... endfunction
 
 function! s:infoDefinitionHandler(next, showstatus, msg) abort dict
   " gopls returns a []Location; just take the first one.

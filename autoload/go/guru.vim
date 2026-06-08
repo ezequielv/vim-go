@@ -235,110 +235,251 @@ function! go#guru#Describe(selected) abort
   call s:run_guru(args)
 endfunction
 
-function! go#guru#DescribeInfo(showstatus) abort
+"+ prev: v2: function! go#guru#DescribeInfo(showstatus) abort
+"+ prev: v2:
+"+ prev: v2:   " check if the version of Vim being tested supports json_decode()
+"+ prev: v2:   if !exists("*json_decode")
+"+ prev: v2:     call go#util#EchoError("GoDescribeInfo requires 'json_decode'. Update your Vim/Neovim version.")
+"+ prev: v2:     return
+"+ prev: v2:   endif
+"+ prev: v2:
+"+ prev: v2:   " TODO: remove: orig: \ 'custom_parse': function('s:info'),
+"+ prev: v2:   let args = {
+"+ prev: v2:         \ 'mode': 'describe',
+"+ prev: v2:         \ 'format': 'json',
+"+ prev: v2:         \ 'selected': -1,
+"+ prev: v2:         \ 'needs_scope': 0,
+"+ prev: v2:         \ 'custom_parse': function('s:info_call_with_result_dict', [ function('s:info_resulthandler_showinfo') ]),
+"+ prev: v2:         \ 'disable_progress': a:showstatus == 0,
+"+ prev: v2:         \ }
+"+ prev: v2:   "+ prev: v1: " TODO: TESTING: move this inside the brackets above once this works
+"+ prev: v2:   "+ prev: v1: let args.custom_parse = function('s:info_call_with_result_dict', [ function('s:info_resulthandler_showinfo') ])
+"+ prev: v2:
+"+ prev: v2:   call s:run_guru(args)
+"+ prev: v2: endfunction
 
+" MAYBE: rename: *Info* -> *Describe* (even GetInfo* -> Describe*)
+function! go#guru#GetInfoCustom(showstatus, fn_resulthandler) abort
+  " XREF: see go#lsp#GetDocCustom() {{{
+  let l:retdict_error = {
+        \ }
+
+  if type(a:fn_resulthandler) != type(function('len'))
+    call go#util#update_result_err_dict(
+          \   l:retdict_error,
+          \   'invalid_arg',
+          \   "go#guru#GetInfoCustom(): a:fn_resulthandler is not a function/funcref"
+          \ )
   " check if the version of Vim being tested supports json_decode()
-  if !exists("*json_decode")
-    call go#util#EchoError("GoDescribeInfo requires 'json_decode'. Update your Vim/Neovim version.")
+  elseif !exists("*json_decode")
+    call go#util#update_result_err_dict(
+          \   l:retdict_error,
+          \   'editor_support_missing',
+          \   "go#guru#GetInfoCustom() requires 'json_decode'. Update your Vim/Neovim version."
+          \ )
+  endif
+  if go#util#finalize_result_err_dict(l:retdict_error).err_flag
+    " MAYBE: make sure that this is called asynchronously, and after this
+    " (caller) function completes.
+    "? call a:fn_resulthandler(l:retdict_error)
+    call call(a:fn_resulthandler, [ l:retdict_error ])
     return
   endif
+  " }}}
 
   let args = {
         \ 'mode': 'describe',
         \ 'format': 'json',
         \ 'selected': -1,
         \ 'needs_scope': 0,
-        \ 'custom_parse': function('s:info'),
+        \ 'custom_parse': function('s:info_call_with_result_dict', [ a:fn_resulthandler ]),
         \ 'disable_progress': a:showstatus == 0,
         \ }
 
   call s:run_guru(args)
 endfunction
 
-function! s:info(exit_val, output, mode)
+function! go#guru#DescribeInfo(showstatus) abort
+  "+ prev: v1: return go#guru#GetInfoCustom(a:showstatus, function('s:info_resulthandler_showinfo') )
+  return go#guru#GetInfoCustom(a:showstatus, function('go#util#ShowInfoResult') )
+endfunction
+
+function! s:parse_info(exit_val, output, mode)
+  let l:retdict = {
+        \   'parse_args': {
+        \     'exit_val': a:exit_val,
+        \     'output': a:output,
+        \     'mode': a:mode,
+        \   },
+        \ }
+
   if a:exit_val != 0
-    return
+    return go#util#update_result_err_dict(l:retdict, 'cmd_exit_val')
+  endif
+
+  if type(a:output) != type("")
+    return go#util#update_result_err_dict(l:retdict, 'output_invalid_type')
+  endif
+
+  if empty(a:output)
+    return go#util#update_result_err_dict(l:retdict, 'output_empty')
   endif
 
   if a:output[0] !=# '{'
-    return
-  endif
-
-  if empty(a:output) || type(a:output) != type("")
-    return
+    return go#util#update_result_err_dict(l:retdict, 'output_invalid_format')
   endif
 
   let result = json_decode(a:output)
   if type(result) != type({})
-    call go#util#EchoError(printf("malformed output from guru: %s", a:output))
-    return
+    return go#util#update_result_err_dict(l:retdict, 'output_json_parse_error')
   endif
+  let l:retdict.output_parsed = l:result
 
   if !has_key(result, 'detail')
     " if there is no detail check if there is a description and print it
-    if has_key(result, "desc")
-      call go#util#EchoInfo(result["desc"])
-      return
+    if !has_key(result, "desc")
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "detail key is missing, and no fallback 'desc' key either. Please open a bug report on vim-go repo."
+            \ )
     endif
 
-    call go#util#EchoError("detail key is missing. Please open a bug report on vim-go repo.")
-    return
+    let detail = 'from_desc'
+    " TODO: move inside 'elseif' below: let info = result["desc"]
+  else
+    let detail = result['detail']
   endif
+  let l:retdict.output_detail_id = detail
 
-  let detail = result['detail']
-  let info = ""
+  let [info, info_doc_key, info_typeid] = ["", "", ""]
 
   " guru gives different information based on the detail mode. Let try to
   " extract the most useful information
 
   if detail == "value"
     if !has_key(result, 'value')
-      call go#util#EchoError("value key is missing. Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "value key is missing. Please open a bug report on vim-go repo."
+            \ )
     endif
 
     let val = result["value"]
     if !has_key(val, 'type')
-      call go#util#EchoError("type key is missing (value.type). Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "type key is missing (value.type). Please open a bug report on vim-go repo."
+            \ )
     endif
 
-    let info = val["type"]
+    let [info_doc_key, info_typeid] = [val["type"], "type"]
   elseif detail == "type"
     if !has_key(result, 'type')
-      call go#util#EchoError("type key is missing. Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "type key is missing. Please open a bug report on vim-go repo."
+            \ )
     endif
 
     let type = result["type"]
     if !has_key(type, 'type')
-      call go#util#EchoError("type key is missing (type.type). Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "type key is missing (type.type). Please open a bug report on vim-go repo."
+            \ )
     endif
 
-    let info = type["type"]
+    let [info_doc_key, info_typeid] = [type["type"], "type"]
   elseif detail == "package"
     if !has_key(result, 'package')
-      call go#util#EchoError("package key is missing. Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "package key is missing. Please open a bug report on vim-go repo."
+            \ )
     endif
 
     let package = result["package"]
     if !has_key(package, 'path')
-      call go#util#EchoError("path key is missing (package.path). Please open a bug report on vim-go repo.")
-      return
+      return go#util#update_result_err_dict(
+            \   l:retdict,
+            \   'output_parsed_missing_data',
+            \   "path key is missing (package.path). Please open a bug report on vim-go repo."
+            \ )
     endif
 
-    let info = printf("package %s", package["path"])
+    let [info_doc_key, info_typeid] = [package["path"], "package"]
+    let info = printf("package %s", info_doc_key)
+  elseif detail == "from_desc"
+    let info = result["desc"]
   elseif detail == "unknown"
     let info = result["desc"]
   else
-    call go#util#EchoError(printf("unknown detail mode found '%s'. Please open a bug report on vim-go repo", detail))
-    return
+    return go#util#update_result_err_dict(
+          \   l:retdict,
+          \   'output_detail_id_unknown',
+          \   printf("unknown detail mode found '%s'. Please open a bug report on vim-go repo", detail)
+          \ )
   endif
 
-  call go#util#ShowInfo(info)
+  "+? prev: v1: if empty(info)
+  "+? prev: v1:   let info = info_doc_key
+  "+? prev: v1: endif
+
+  " TODO: load the other variables inside 'if..elseif'(s) above, so this code
+  " below will always have all these members.
+  " done: change (rename) keys:
+  "  MAYBE: not: todo: key: info_friendly -> info_friendlyid ("friendly" identifier that was extracted from the backend)
+  " TODO: document (where?) members that are not set from this module (but
+  "  will be set in others, like 'lsp):
+  "   'info_docstring_ml' (string) ("docstring": string with the actual
+  "    documentation text, multiline): 'lsp' seems to extract this, but 'guru'
+  "    does not (so an extra call to "go doc" will be done by our caller, if
+  "    needed).
+  let l:retdict.result_info = {
+        \   'info_friendly': info,
+        \   'info_doc_key': info_doc_key,
+        \   'info_typeid': info_typeid,
+        \ }
+
+  " updates with defaults, calculated fields
+  call go#util#UpdateInfoResult(l:retdict.result_info)
+
+  return go#util#update_result_err_dict(l:retdict)
 endfunction
+
+"+ prev: v1: function! s:info(exit_val, output, mode)
+"+ prev: v1:   let l:info_dict = go#util#finalize_result_err_dict(s:parse_info(a:exit_val, a:output, a:mode))
+"+ prev: v1:   if l:info_dict.err_flag
+"+ prev: v1:     call go#util#EchoError(l:info_dict.err_msg)
+"+ prev: v1:     return
+"+ prev: v1:   endif
+"+ prev: v1:   " success
+"+ prev: v1:   call go#util#ShowInfo(l:info_dict.result_info.info_friendly)
+"+ prev: v1: endfunction
+
+" NOTE: we could also use '...' instead of 'exit_val, output, mode', and pass
+" that to the parsing function.
+function! s:info_call_with_result_dict(Func, exit_val, output, mode)
+  let l:info_dict = go#util#finalize_result_err_dict(s:parse_info(a:exit_val, a:output, a:mode))
+  return call(a:Func, [ l:info_dict ])
+endfunction
+
+" NOTE: moved to go#util#ShowInfoResult()
+"+  moved: " NOTE: the '...' is to give forward-compatibility
+"+  moved: function! s:info_resulthandler_showinfo(info_dict, ...) abort
+"+  moved:   if a:info_dict.err_flag
+"+  moved:     call go#util#EchoError(a:info_dict.err_msg)
+"+  moved:     return
+"+  moved:   endif
+"+  moved:   " success
+"+  moved:   call go#util#ShowInfo(a:info_dict.result_info.info_friendly)
+"+  moved: endfunction
 
 " Show possible targets of selected function call
 function! go#guru#Callees(selected) abort

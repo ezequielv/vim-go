@@ -642,6 +642,206 @@ endfunction
 function! s:noop(...) abort dict
 endfunction
 
+" NOTE: a:k is either a string or a list of strings.
+function! go#util#dict_remove_safe(d, k) abort
+  if type(a:k) == type('')
+    if has_key(a:d, a:k)
+      unlet a:d[a:k]
+    endif
+  else
+    call filter(a:d, 'index(a:k, v:key) < 0')
+  endif
+  return a:d
+endfunction
+
+" "result_err_dict" support
+
+let s:go_errcodes_defs = {}
+
+function! go#util#update_errcodes_defs(defs_dict)
+  call extend(s:go_errcodes_defs, a:defs_dict, 'force')
+endfunction
+
+call go#util#update_errcodes_defs(
+      \   {
+      \     'cmd_exit_val': 'backend tool exited with an error code',
+      \     'editor_support_missing': 'missing required feature in vim/neovim editor build',
+      \     'invalid_arg': 'invalid function argument value/type',
+      \     'output_has_error_info': 'data received from backend tool contains the error message',
+      \     'output_invalid_type': 'data received from backend tool is of an invalid/unexpected/unsupported type',
+      \     'output_empty': 'data received from backend tool is empty',
+      \     'output_invalid_format': 'data received from backend tool looks to be in an invalid/unexpected/unsupported format',
+      \     'output_json_parse_error': 'data received from backend tool failed to parse as a valid JSON document',
+      \     'output_parsed_missing_data': 'data received from backend tool is missing required information/fields/keys',
+      \     'output_detail_id_unknown': 'unknown detail mode found',
+      \   }
+      \ )
+
+" optional args:
+"  [0]: err_val :
+"   zero (default): no error
+"    'err_flag': set to zero
+"    'err_reason_code': is cleared
+"   non-zero: error condition, but the error code is unknown
+"    'err_flag': is set to a non-zero value
+"    'err_reason_code': is cleared
+"   string : error code
+"    'err_flag': is set to a non-zero value
+"    'err_reason_code': set to the specified string value
+"  [1]: err_msg :
+"   (only used when 'err_flag' is truthy)
+"   'err_msg': set to the specified string value
+function! go#util#update_result_err_dict(result_dict, ...)
+  let l:err_val = get(a:000, 0, 0)
+  let l:err_val_type = type(l:err_val)
+
+  if l:err_val_type == type(0)
+    let a:result_dict.err_flag = l:err_val
+  elseif l:err_val_type == type('')
+    let a:result_dict.err_flag = 1
+    let a:result_dict.err_reason_code = l:err_val
+  else
+    call go#util#EchoError(printf(
+          \   "go#util#update_result_err_dict(): unsupported data type for l:err_val."
+          \     ."type_id=%d"
+          \   , l:err_val_type
+          \ ))
+  endif
+
+  if !a:result_dict.err_flag
+    "- unlet! a:result_dict['err_reason_code']
+    "- unlet! a:result_dict['err_msg']
+    call go#util#dict_remove_safe(a:result_dict, ['err_reason_code', 'err_msg'])
+  endif
+
+  " MAYBE: (optional) if a:result_dict.err_flag: fill out 'err' from
+  " 'err_reason_code' (default description if err_reason_code does not exist
+  " or is the empty string).
+  if a:result_dict.err_flag && (a:0 >= 2)
+    let a:result_dict.err_msg = a:2
+  endif
+
+  return a:result_dict
+endfunction
+
+function! go#util#finalize_result_err_dict(result_dict)
+  if get(a:result_dict, 'err_flag', 0)
+    call extend(a:result_dict,
+          \   {
+          \     'err_reason_code': '',
+          \     'err_msg': '',
+          \   },
+          \   'keep'
+          \ )
+    if empty(a:result_dict.err_msg)
+      let a:result_dict.err_msg =
+            \ ( ( !empty(a:result_dict.err_reason_code) )
+            \   ? get(s:go_errcodes_defs, a:result_dict.err_reason_code, printf("error code: %s", a:result_dict.err_reason_code))
+            \   : "unknown error"
+            \ )
+    endif
+  else
+    let [a:result_dict.err_flag, a:result_dict.err_reason_code, a:result_dict.err_msg] = [0, "", ""]
+  endif
+  return a:result_dict
+endfunction
+
+" NOTE: the '...' is to give forward-compatibility
+function! go#util#ShowInfoResult(info_dict, ...) abort
+  if a:info_dict.err_flag
+    call go#util#EchoError(a:info_dict.err_msg)
+    return
+  endif
+  " success
+  call go#util#ShowInfo(a:info_dict.result_info.info_friendly)
+endfunction
+
+" NOTE: output from lsp might include:
+"  'info_doc_signature':
+"   examples:
+"    string in source file ('{{'..'}}' is cursor position) '->' output string
+"     fmt.{{P}}rintln("Hello world!") ->
+"      func fmt.Println(a ...interface {}) (n int, err error)
+"     {{f}}mt.Println("Hello world!") ->
+"      package fmt
+let s:update_info_result_transform_list = [
+      \   {
+      \     'match_field': 'info_doc_signature',
+      \     'match_regex': '\v^(func)\s+([a-zA-Z][^[:blank:]\(\)]*)\s*\(.*$',
+      \     'output_fields': {
+      \         'match_groupids': {
+      \             'info_doc_key': 2,
+      \             'info_typeid': 1,
+      \             'info_friendly': ( 99 + 'TODO: remove this line (historic)' ),
+      \           },
+      \       },
+      \   },
+      \   {
+      \     'match_field': 'info_doc_signature',
+      \     'match_regex': '\v^(package)\s+([a-zA-Z][^[:blank:]]*).*$',
+      \     'output_fields': {
+      \         'match_groupids': {
+      \             'info_doc_key': 2,
+      \             'info_typeid': 1,
+      \             'info_friendly': ( 99 + 'TODO: remove this line (historic)' ),
+      \           },
+      \       },
+      \   },
+      \   {
+      \     'match_field': 'info_doc_signature',
+      \     'match_regex': '\v^(package|func|var)\s+\S.*$',
+      \     'output_fields': {
+      \         'match_groupids': {
+      \             'info_friendly': 0,
+      \           },
+      \       },
+      \   },
+      \ ]
+
+function! go#util#update_dict_custom(data_dict, transform_dict_list) abort
+  for l:transform_elem in a:transform_dict_list
+    " NOTE: the following are returned by vim/well-defined functions, and
+    " their types don't change, so we don't need to "unlet" them:
+    "  l:match_list
+    unlet! l:match_field l:match_srcval l:match_regex l:output_fields_dict l:match_groupids_dict l:match_group_val
+
+    let l:match_field = get(l:transform_elem, 'match_field', '')
+    if empty(l:match_field) | continue | endif
+
+    let l:match_srcval = get(a:data_dict, l:match_field, '')
+    if empty(l:match_srcval) | continue | endif
+
+    let l:output_fields_dict = get(l:transform_elem, 'output_fields')
+    if empty(l:output_fields_dict) | continue | endif
+
+    let l:match_regex = get(l:transform_elem, 'match_regex', '')
+    if !empty(l:match_regex)
+      let l:match_groupids_dict = get(l:output_fields_dict, 'match_groupids')
+      if !empty(l:match_groupids_dict)
+        let l:match_list = matchlist(l:match_srcval, l:match_regex)
+        if !empty(l:match_list)
+          for [l:output_field_key, l:match_groupid] in items(l:match_groupids_dict)
+            let l:match_group_val = get(l:match_list, l:match_groupid, '')
+            " avoid overwriting existing dictionary entries (so element order
+            " in 'a:transform_dict_list' determines priority).
+            if !empty(l:match_group_val) && empty(get(a:data_dict, l:output_field_key))
+              let a:data_dict[l:output_field_key] = l:match_group_val
+            endif
+            " NOTE: dictionary keys are always retrieved as strings, so no
+            " need to "unlet" 'l:output_field_key'.
+            unlet l:match_groupid
+          endfor
+        endif
+      endif
+    endif
+  endfor
+  return a:data_dict
+endfunction
+
+function! go#util#UpdateInfoResult(info_dict) abort
+  return go#util#update_dict_custom(a:info_dict, s:update_info_result_transform_list)
+endfunction
+
 " go#util#HighlightPositions highlights using text properties if possible and
 " falls back to matchaddpos() if necessary. It works around matchaddpos()'s
 " limit of only 8 positions per call by calling matchaddpos() with no more

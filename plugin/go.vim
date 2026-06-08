@@ -250,6 +250,7 @@ function! s:register()
     return
   endif
 
+  " [ezequielv] DEBUG: call evlib#debug#DebugMessage( 'vim-go/plugin/go.vim: s:register(): expand("<afile>:p"): ' . expand('<afile>:p') )
   call go#lsp#DidOpen(expand('<afile>:p'))
 endfunction
 
